@@ -19,7 +19,13 @@ else
 fi
 
 SHUTTING_DOWN=0
-trap 'SHUTTING_DOWN=1' TERM INT
+CHILD=
+# As PID 1 in the Docker image this shell is the only process `docker stop`
+# signals, so TERM has to be passed on for the proxy to shut down gracefully.
+# INT is not: a terminal's Ctrl-C already reaches the proxy, and it treats a
+# second signal as "exit immediately".
+trap 'SHUTTING_DOWN=1; [ -z "$CHILD" ] || kill -TERM "$CHILD" 2>/dev/null' TERM
+trap 'SHUTTING_DOWN=1' INT
 trap '' PIPE
 
 RESTART_COUNT=0
@@ -48,9 +54,18 @@ while true; do
     echo "[supervisor] Starting proxy..."
   fi
 
-  # Run in subshell so crashes don't kill the supervisor
-  (exec $PROXY_CMD)
-  EXIT_CODE=$?
+  # Run in the background so the TERM trap can run while the proxy does
+  $PROXY_CMD &
+  CHILD=$!
+  # A TERM that arrived before CHILD was set had nobody to go to
+  [ $SHUTTING_DOWN -eq 0 ] || kill -TERM "$CHILD" 2>/dev/null
+  # A trapped signal interrupts wait, so wait until the proxy itself is gone
+  while :; do
+    wait "$CHILD"
+    EXIT_CODE=$?
+    kill -0 "$CHILD" 2>/dev/null || break
+  done
+  CHILD=
 
   if [ $SHUTTING_DOWN -eq 1 ] || [ $EXIT_CODE -eq 0 ]; then
     echo "[supervisor] Proxy exited cleanly."
@@ -66,4 +81,5 @@ while true; do
   fi
 
   sleep 1
+  [ $SHUTTING_DOWN -eq 0 ] || break
 done
